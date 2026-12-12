@@ -3,7 +3,7 @@
 (function () {
   'use strict';
 
-  const CACHE_KEY = 'urbex-places-v3';
+  const CACHE_KEY = 'urbex-places-v4';
   const CACHE_TTL = 24 * 60 * 60 * 1000;
 
   // Contorno approssimato della Sicilia (lat, lon) + isole minori.
@@ -205,34 +205,62 @@
     return m ? { lon: +m[1], lat: +m[2] } : null;
   }
 
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+
+  // Wikidata rifiuta le richieste troppo ravvicinate (errore 429): in quel caso aspetto e riprovo.
   async function sparql(query) {
     const url = 'https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query);
-    const json = await fetchJSON(url, { headers: { Accept: 'application/sparql-results+json' } }, 60000);
-    return json.results.bindings;
+    const delays = [15000, 65000]; // Wikidata a volte accetta solo 1 richiesta al minuto
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const json = await fetchJSON(url, { headers: { Accept: 'application/sparql-results+json' } }, 60000);
+        return json.results.bindings;
+      } catch (e) {
+        const status = parseInt(e.message, 10);
+        const retriable = !status || status === 429 || status >= 500;
+        if (!retriable || attempt >= delays.length) throw e;
+        console.warn(`Wikidata non ha risposto (${e.message}), riprovo tra ${delays[attempt] / 1000}s`);
+        await wait(delays[attempt]);
+      }
+    }
   }
 
-  // --- Fonte 1: Wikidata (tutta Italia) ---
-  async function fromWikidata() {
-    const q = `
-      SELECT ?i ?iLabel ?iDescription ?c ?img ?itw ?enw ?instLabel WHERE {
-        { ?i wdt:P5817 ?s. VALUES ?s { wd:Q63065035 wd:Q56651571 wd:Q104664889 } }
-        UNION { VALUES ?t { wd:Q74047 wd:Q350895 wd:Q106765618 } ?i wdt:P31 ?t. }
-        ?i wdt:P17 wd:Q38; wdt:P625 ?c.
-        OPTIONAL { ?i wdt:P18 ?img }
-        OPTIONAL { ?i wdt:P31 ?inst }
-        OPTIONAL { ?itw schema:about ?i; schema:isPartOf <https://it.wikipedia.org/> }
-        OPTIONAL { ?enw schema:about ?i; schema:isPartOf <https://en.wikipedia.org/> }
-        SERVICE wikibase:label { bd:serviceParam wikibase:language "it,en". }
-      }`;
-    return groupWikidata(await sparql(q), 'wikidata');
+  // Copia di riserva (data/osm-sicilia.json): luoghi OSM della Sicilia e, sotto "wikidata",
+  // i luoghi di tutta Italia. La aggiorna ogni settimana GitHub con update_osm.py.
+  let snapshotPromise = null;
+  const snapshot = () => snapshotPromise || (snapshotPromise =
+    fetchJSON('data/osm-sicilia.json', { cache: 'no-cache' }, 20000).catch(e => { snapshotPromise = null; throw e; }));
+
+  // Le righe della copia sono salvate come testo semplice: le riporto nel formato di Wikidata.
+  const fromSnapshotRows = rows => rows.map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, { value: v }])));
+
+  // Imposta categoria, storia e fonte dei luoghi della selezione curata.
+  function applyCurated(places) {
+    for (const p of places) {
+      const c = CURATED.find(x => x.qid === p.wikidata);
+      if (c) { p.source = 'curated'; p.cat = c.cat; p.history = c.history; }
+    }
+    // I curati prima, così vincono sui doppioni.
+    return places.sort((a, b) => (b.source === 'curated') - (a.source === 'curated'));
   }
 
-  // --- Fonte 2: lista curata (coordinate e foto da Wikidata) ---
-  async function fromCurated() {
-    const values = CURATED.map(c => 'wd:' + c.qid).join(' ');
+  // --- Fonte 1 e 2: Wikidata (tutta Italia) + selezione curata, in UNA sola richiesta ---
+  async function fromWikidata(onPartial) {
+    let snapPlaces = null;
+    try {
+      const snap = await snapshot();
+      if (snap.wikidata && snap.wikidata.length) {
+        snapPlaces = applyCurated(groupWikidata(fromSnapshotRows(snap.wikidata), 'wikidata'));
+        onPartial && onPartial(snapPlaces);
+      }
+    } catch (e) { console.warn('Copia di riserva Wikidata assente', e.message); }
+
+    const curatedIds = CURATED.map(c => 'wd:' + c.qid).join(' ');
     const q = `
       SELECT ?i ?iLabel ?iDescription ?c ?img ?itw ?enw ?instLabel WHERE {
-        VALUES ?i { ${values} }
+        { ?i wdt:P5817 ?s. VALUES ?s { wd:Q63065035 wd:Q56651571 wd:Q104664889 } ?i wdt:P17 wd:Q38. }
+        UNION { VALUES ?t { wd:Q74047 wd:Q350895 wd:Q106765618 } ?i wdt:P31 ?t; wdt:P17 wd:Q38. }
+        UNION { VALUES ?i { ${curatedIds} } }
         ?i wdt:P625 ?c.
         OPTIONAL { ?i wdt:P18 ?img }
         OPTIONAL { ?i wdt:P31 ?inst }
@@ -240,13 +268,17 @@
         OPTIONAL { ?enw schema:about ?i; schema:isPartOf <https://en.wikipedia.org/> }
         SERVICE wikibase:label { bd:serviceParam wikibase:language "it,en". }
       }`;
-    const places = groupWikidata(await sparql(q), 'curated');
-    for (const p of places) {
-      const c = CURATED.find(x => x.qid === p.wikidata);
-      if (c) { p.cat = c.cat; p.history = c.history; }
+    try {
+      const live = applyCurated(groupWikidata(await sparql(q), 'wikidata'));
+      if (!live.length) throw new Error('risposta vuota');
+      return live;
+    } catch (e) {
+      if (snapPlaces) { snapPlaces.fromSnapshot = true; return snapPlaces; }
+      throw e;
     }
-    return places;
   }
+
+
 
   function groupWikidata(rows, source) {
     const byId = new Map();
@@ -296,7 +328,7 @@
     const byId = new Map();
     let snapOk = false;
     try {
-      const snap = await fetchJSON('data/osm-sicilia.json', { cache: 'no-cache' }, 20000);
+      const snap = await snapshot();
       for (const el of snap.elements || []) byId.set(el.type + el.id, el);
       snapOk = byId.size > 0;
       if (snapOk && onPartial) onPartial(normalizeOSM([...byId.values()]));
@@ -427,41 +459,55 @@
 
   /* Carica i luoghi. onUpdate viene chiamato con i dati in cache (subito)
      e poi con i dati freschi quando arrivano. */
+  const RETRY_AFTER = 10 * 60 * 1000; // se una fonte non ha risposto, riprovo dopo 10 minuti
+
   async function load({ force = false, onUpdate, onStatus }) {
+    snapshotPromise = null;
     const cached = readCache();
     if (cached && cached.places && cached.places.length) {
       onUpdate(cached);
-      if (!force && Date.now() - cached.updated < CACHE_TTL) return cached;
+      const fresh = Date.now() - cached.updated < CACHE_TTL;
+      const justChecked = Date.now() - (cached.checked || 0) < RETRY_AFTER;
+      if (!force && (fresh || justChecked)) return cached;
     }
     onStatus && onStatus('Aggiornamento dei luoghi dalle fonti…');
     const results = {};
     const early = {};
     const sources = {};
     // Fino all'arrivo dei dati freschi uso quelli vecchi di ogni fonte.
-    const old = k => cached ? cached.places.filter(p => p.source === k) : [];
-    const combine = () => merge(['curated', 'wikidata', 'osm'].map(k =>
-      (results[k] || early[k] || old(k)).map(p => ({ ...p }))));
+    // La fonte "wikidata" comprende anche i luoghi della selezione curata.
+    const SRC = { wikidata: ['curated', 'wikidata'], osm: ['osm'] };
+    const old = k => cached ? cached.places.filter(p => SRC[k].includes(p.source)) : [];
+    const combine = () => merge(['wikidata', 'osm'].map(k => (results[k] || early[k] || old(k)).map(p => ({ ...p }))));
+    const partial = () => onUpdate({ updated: cached ? cached.updated : 0, places: combine(), sources: { ...sources }, partial: true });
     const jobs = {
-      curated: fromCurated(),
-      wikidata: fromWikidata(),
-      osm: fromOSM(partial => {
-        early.osm = partial;
-        onUpdate({ updated: cached ? cached.updated : 0, places: combine(), sources: { ...sources }, partial: true });
-      })
+      wikidata: fromWikidata(list => { early.wikidata = list; partial(); }),
+      osm: fromOSM(list => { early.osm = list; partial(); })
     };
     await Promise.all(Object.entries(jobs).map(async ([k, pr]) => {
-      try { results[k] = await pr; sources[k] = { ok: true, n: results[k].length }; }
-      catch (e) {
+      try {
+        results[k] = await pr;
+        const backup = !!results[k].fromSnapshot;
+        if (k === 'wikidata') {
+          const nc = results[k].filter(p => p.source === 'curated').length;
+          sources.curated = { ok: true, n: nc, backup };
+          sources.wikidata = { ok: true, n: results[k].length - nc, backup };
+        } else sources[k] = { ok: true, n: results[k].length, backup };
+      } catch (e) {
         console.warn('Fonte non raggiungibile:', k, e);
-        sources[k] = { ok: false, error: String(e.message || e) };
-        results[k] = old(k);
+        const fail = { ok: false, error: String(e.message || e) };
+        if (k === 'wikidata') { sources.curated = fail; sources.wikidata = fail; } else sources[k] = fail;
+        results[k] = early[k] || old(k);
       }
       // Mostro subito i luoghi di questa fonte, senza aspettare le altre.
-      onUpdate({ updated: cached ? cached.updated : 0, places: combine(), sources: { ...sources }, partial: true });
+      partial();
     }));
     const places = combine();
     if (!places.length && cached) return cached;
-    const data = { updated: Date.now(), places, sources };
+    // Segno i dati come "aggiornati" solo se Wikidata ha risposto davvero: altrimenti
+    // riprovo alla prossima apertura (dopo 10 minuti), invece di aspettare 24 ore.
+    const liveOk = sources.wikidata && sources.wikidata.ok && !sources.wikidata.backup;
+    const data = { updated: liveOk ? Date.now() : (cached ? cached.updated : 0), checked: Date.now(), places, sources };
     writeCache(data);
     onUpdate(data);
     return data;

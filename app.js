@@ -555,7 +555,9 @@
     ];
     $('#sources').innerHTML = src.map(([k, n, d]) => {
       const s = state.sources[k];
-      const st = !s ? '<b class="wait">in attesa…</b>' : s.ok ? `<b class="ok">${s.n} luoghi</b>` : '<b class="ko">non raggiungibile, uso i dati precedenti</b>';
+      const st = !s ? '<b class="wait">in attesa…</b>'
+        : !s.ok ? '<b class="ko">non raggiungibile, riprovo tra poco</b>'
+        : s.backup ? `<b class="wait">${s.n} luoghi (copia di riserva)</b>` : `<b class="ok">${s.n} luoghi</b>`;
       return `<li><div class="row">${n}${st}</div><span>${d}</span></li>`;
     }).join('') + '<li><div class="row">Wikipedia e Wikimedia Commons</div><span>Storia e foto, cercate quando apri un luogo. Si mostrano solo se riguardano proprio quel luogo (stesso nome e posizione vicina).</span></li>';
     $('#last-update').textContent = state.updated ? 'Ultimo aggiornamento: ' + new Date(state.updated).toLocaleString('it-IT') : '';
