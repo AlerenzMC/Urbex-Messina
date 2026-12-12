@@ -68,53 +68,116 @@
   const RISK_LABELS = { 1: 'Moderato', 2: 'Elevato', 3: 'Critico' };
   const CURATED_RISK = Object.fromEntries(CURATED.filter(c => c.risk).map(c => [c.qid, c.risk]));
 
+  // Profili di pericolo per tipo di luogo: il primo che corrisponde vince.
+  // test(nome, testo completo, tag OSM, luogo) → vero se il profilo si applica.
+  const PROFILES = [
+    { id: 'miniera', label: 'Miniere e pozzi', level: 3,
+      test: (n, x, t, p) => /^(ex\s+)?(miniera|zolfara|solfara|pozzo)\b/.test(n) || /mineshaft|adit/.test(t['abandoned:man_made'] || t.man_made || '') ||
+        (p.cat === 'industria' && /miniera|zolf|solfar|\bmine\b/.test(x)),
+      hazards: ['Pozzi verticali senza protezione, a volte nascosti dalla vegetazione', 'Gallerie con poco ossigeno o gas tossici', 'Armature marce e cumuli di scorie che franano'],
+      tip: 'Resta all\'esterno: non entrare mai in gallerie o pozzi, nemmeno per pochi metri.' },
+    { id: 'cava', label: 'Cave', level: 2,
+      test: (n, x, t, p) => /^(ex\s+)?cava\b/.test(n) || (p.cat === 'industria' && /\bcava\b|quarry/.test(x)) || t['abandoned:landuse'] === 'quarry',
+      hazards: ['Pareti verticali e bordi che franano', 'Massi instabili che possono staccarsi', 'Laghetti sul fondo, spesso profondi e freddi'],
+      tip: 'Stai lontano sia dal bordo sia dalla base delle pareti.' },
+    { id: 'militare', label: 'Siti militari', level: 2,
+      test: (n, x, t) => /bunker|polveriera|caserma|batteria|fortino|garitta|postazione|militar|seconda guerra|ii g\.?m|antiaere|casamatta/.test(x) || t.military || t['abandoned:military'],
+      hazards: ['Possibili residuati bellici (munizioni, ordigni): non toccare oggetti metallici', 'Ambienti sotterranei bui, a volte allagati', 'Feritoie, botole e scale senza parapetti'],
+      tip: 'Se vedi qualcosa che sembra un ordigno, allontanati e chiama il 112.' },
+    { id: 'ospedale', label: 'Ospedali e sanatori', level: 2,
+      test: (n, x) => /ospedale|sanatorio|manicomio|ospizio|clinica|preventorio|lazzaretto|ospedaliero/.test(x),
+      hazards: ['Edificio su più piani: solai e scale possono cedere', 'Vani ascensore aperti e cavedi senza protezione', 'Vetri rotti, materiale sanitario e possibile amianto'],
+      tip: 'Mascherina FFP3 e guanti; non salire ai piani alti se i solai sono crepati o bagnati.' },
+    { id: 'ferrovia', label: 'Ferrovie e stazioni', level: 1,
+      test: (n, x, t, p) => p.cat === 'stazione' || /casello|deposito locomotive|rimessa locomotive/.test(x),
+      hazards: ['La linea accanto potrebbe essere ancora in uso: i treni arrivano veloci e silenziosi', 'Pensiline e coperture fragili', 'Fosse d\'ispezione e sottopassi bui'],
+      tip: 'Non camminare sui binari e non attraversarli: verifica prima se la linea è attiva.' },
+    { id: 'teatro', label: 'Teatri e cinema', level: 2,
+      test: (n, x) => /teatro|cinema|politeama|anfiteatro coperto/.test(x),
+      hazards: ['Palco con botole e fosse dell\'orchestra', 'Controsoffitti e balconate che possono crollare', 'Sale buie senza finestre'],
+      tip: 'Serve una torcia potente; cammina solo dove il pavimento è sano.' },
+    { id: 'ricettivo', label: 'Hotel, colonie e scuole', level: 2,
+      test: (n, x) => /albergo|hotel|colonia|scuola|collegio|convitto|villaggio turistico|ostello|istituto/.test(x),
+      hazards: ['Piscine vuote e vani ascensore aperti', 'Pavimenti marci per le infiltrazioni d\'acqua', 'Vetri rotti e rifiuti'],
+      tip: 'Prova ogni pavimento prima di camminarci e tieniti lontano dai vani scala danneggiati.' },
+    { id: 'chiesa', label: 'Chiese e conventi', level: 2,
+      test: (n, x) => /chiesa|convento|monastero|cappella|abbazia|santuario|eremo|basilica|oratorio/.test(n),
+      hazards: ['Volte e cupole lesionate', 'Campanili e coperture instabili', 'Cripte e pavimenti sopra vuoti'],
+      tip: 'Non sostare sotto archi e volte crepati; rispetta il luogo.' },
+    { id: 'castello', label: 'Castelli, torri e fortificazioni', level: 2,
+      test: (n, x, t) => /castello|torre|rocca|fortezza|bastione|\bmura\b|fortilizio/.test(n) || t.castle_type,
+      hazards: ['Spesso su alture o dirupi: rischio di cadute', 'Murature che si sgretolano', 'Scale e camminamenti senza parapetti'],
+      tip: 'Stai lontano dai bordi e non arrampicarti sulle mura.' },
+    { id: 'costa', label: 'Tonnare, fari e strutture sul mare', level: 2,
+      test: (n, x) => /tonnara|faro\b|semaforo|salina|scalo|approdo|lanterna/.test(x),
+      hazards: ['Ferro e cemento corrosi dalla salsedine', 'Scogli e mare a ridosso delle strutture', 'Coperture metalliche arrugginite'],
+      tip: 'Controlla mare e vento prima di andare; non salire su strutture metalliche.' },
+    { id: 'acqua', label: 'Mulini, dighe e acquedotti', level: 2,
+      test: (n, x) => /mulino|diga|acquedotto|cisterna|frantoio|centrale idro|lavatoio|gebbia|noria/.test(x),
+      hazards: ['Canali, vasche e pozzi d\'acqua più profondi di quanto sembrano', 'Pavimenti e solai in legno marcio', 'Superfici scivolose e muschio'],
+      tip: 'Non avvicinarti all\'acqua ferma e non camminare sui bordi delle vasche.' },
+    { id: 'industria', label: 'Fabbriche e impianti', level: 2,
+      test: (n, x, t, p) => p.cat === 'industria' || /fabbrica|stabiliment|cementific|centrale|opificio|zuccherific|distilleria|oleificio|pastificio|gasometro|fornace|ciminiera|filanda|cantina sociale/.test(x),
+      hazards: ['Macchinari, vasche e serbatoi, a volte con residui chimici', 'Coperture in eternit (amianto) che si sbriciolano', 'Ciminiere e capannoni instabili'],
+      tip: 'Evita i capannoni con il tetto in eternit rotto e non toccare fusti o serbatoi.' },
+    { id: 'ponte', label: 'Ponti e viadotti', level: 2,
+      test: n => /\bponte\b|viadotto/.test(n),
+      hazards: ['Parapetti mancanti o rotti: rischio di cadute dall\'alto', 'Impalcato degradato'],
+      tip: 'Non camminare sull\'impalcato se ha buchi o ferri scoperti.' },
+    { id: 'cimitero', label: 'Cimiteri e cripte', level: 1,
+      test: n => /cimitero|cripta|ossario|mausoleo|necropoli/.test(n),
+      hazards: ['Lastre di tombe e cripte instabili', 'Vegetazione che nasconde buche'],
+      tip: 'Massimo rispetto: non toccare tombe e resti.' },
+    { id: 'rurale', label: 'Masserie, ville e case di campagna', level: 2,
+      test: (n, x) => /masseria|baglio|casale|fattoria|cascina|casa colonica|villa|palazzo|palazzina|\bcasa\b|\bcase\b|casolare|podere/.test(n),
+      hazards: ['Tetti e solai in legno spesso crollati', 'Vegetazione fitta che nasconde buche e cisterne', 'Cani da guardia o animali nei terreni vicini'],
+      tip: 'Molte masserie sono ancora proprietà agricole: chiedi al proprietario prima di entrare.' },
+    { id: 'borgo', label: 'Borghi e paesi abbandonati', level: 1,
+      test: (n, x, t, p) => p.cat === 'borgo',
+      hazards: ['Case singole pericolanti, soprattutto ai piani alti', 'Strade dissestate e muri a secco che cedono', 'Edifici che sembrano solidi ma sono lesionati'],
+      tip: 'Percorri le strade ma non entrare nelle case con crepe o tetti crollati.' },
+    { id: 'rudere', label: 'Ruderi', level: 2,
+      test: (n, x, t, p) => p.cat === 'rudere',
+      hazards: ['Murature instabili e caduta di pietre', 'Terreno irregolare e vegetazione', 'Ambienti senza tetto esposti a crolli'],
+      tip: 'Non toccare né scavalcare i muri e tieniti a distanza dalle pareti pericolanti.' },
+    { id: 'edificio', label: 'Edifici abbandonati', level: 2,
+      test: () => true,
+      hazards: ['Solai, scale e coperture che possono cedere', 'Vetri rotti, chiodi e rifiuti', 'Ambienti bui'],
+      tip: 'Mai da soli: casco, torcia e scarpe robuste.' }
+  ];
+
   function riskOf(p) {
-    if (p.wikidata && CURATED_RISK[p.wikidata]) {
-      const [level, note] = CURATED_RISK[p.wikidata];
-      return { level, label: RISK_LABELS[level], reasons: [note], manual: true };
-    }
     const t = p.tags || {};
-    const text = [p.name, p.desc, (p.types || []).join(' '), p.history].join(' ').toLowerCase();
-    const reasons = [];
-    let level;
+    const n = (p.name || '').toLowerCase();
+    // Il tipo si decide da nome, descrizione e categoria; la storia serve solo per terremoti e frane
+    // (es. la storia dei borghi rurali cita la "caserma", ma non sono siti militari).
+    const x = [p.name, p.desc, (p.types || []).join(' ')].join(' ').toLowerCase();
+    const prof = PROFILES.find(pr => pr.test(n, x, t, p));
+    let level = prof.level;
+    const extra = [];
 
-    // Base: il tipo di luogo
-    switch (p.cat) {
-      case 'borgo': level = 1; reasons.push('Paese o borgo all\'aperto: pericoli soprattutto dentro le case'); break;
-      case 'stazione': level = 1; reasons.push('Piccolo edificio ferroviario; la linea vicina potrebbe essere ancora attiva'); break;
-      case 'industria': level = 2; reasons.push('Area industriale: macchinari, vasche, possibile amianto'); break;
-      case 'edificio': level = 2; reasons.push('Edificio chiuso: solai, scale e coperture possono cedere'); break;
-      case 'rudere': level = 2; reasons.push('Struttura in rovina: rischio crolli e cadute di materiale'); break;
-      default: level = 1; reasons.push('Tipo di luogo non classificato: valuta sul posto');
+    // Situazioni specifiche che cambiano il livello
+    if (/terremoto|sism|frana|alluvion|crollat|diruta|distrutt/.test(x + ' ' + (p.history || '').toLowerCase())) {
+      level = Math.max(level, 2); extra.push('Abbandonato dopo terremoto, frana o alluvione: terreno e case instabili');
     }
-
-    // Fattori che alzano il livello
-    // Miniera solo se è il luogo stesso (nome che inizia così, o descrizione di un sito industriale),
-    // non una chiesa o una casa che si chiama "della Zolfara".
-    const name = (p.name || '').toLowerCase();
-    const mineWords = /^(ex\s+)?(miniera|cava|zolfara|solfara|pozzo)\b/;
-    const mineDesc = p.cat === 'industria' && /miniera|zolf|solfar|\bcava\b|\bmine\b/.test([p.desc, (p.types || []).join(' ')].join(' ').toLowerCase());
-    if (mineWords.test(name) || mineDesc || /mineshaft|adit/.test(t['abandoned:man_made'] || t.man_made || '')) {
-      level = 3; reasons.push('Miniera o cava: pozzi, gallerie e gas');
-    }
-    if (/terremoto|sism|frana|alluvion|crollat|diruta|distrutt/.test(text)) {
-      level = Math.max(level, 2); reasons.push('Abbandonato dopo terremoto, frana o alluvione');
-    }
-    if (/ospedale|sanatorio|manicomio|ospizio|fabbrica|cementific|centrale|stabiliment/.test(text)) {
-      level = Math.max(level, 2); reasons.push('Grande struttura su più piani');
-    }
+    if (/fornace|ciminiera/.test(x) && prof.id === 'industria') extra.push('Ciminiere alte e lesionate: non sostare alla base');
+    const levels = parseInt(t['building:levels'], 10);
+    if (levels >= 4) { level = Math.max(level, 2); extra.push(`Edificio di ${levels} piani: cadute dall\'alto e crolli a catena`); }
     const cond = t['building:condition'] || t.condition || '';
-    if (/ruin|dilapidat|bad|poor|collaps/.test(cond)) { level = Math.min(3, level + 1); reasons.push('Segnato come in pessime condizioni'); }
+    if (/ruin|dilapidat|bad|poor|collaps/.test(cond)) { level = Math.min(3, level + 1); extra.push('Segnato dalle fonti come in pessime condizioni'); }
     if (t.hazard || /pericol|amianto|asbest/.test((t.description || '') + ' ' + (t.note || ''))) {
-      level = 3; reasons.push('Pericolo segnalato dalle fonti' + (t.hazard ? ` (${t.hazard})` : ''));
+      level = 3; extra.push('Pericolo segnalato dalle fonti' + (t.hazard ? ` (${t.hazard})` : ''));
     }
     if (/^(private|no)$/.test(t.access || '')) {
-      level = Math.max(level, 2); reasons.push('Accesso vietato o proprietà privata: serve un permesso');
+      level = Math.max(level, 2); extra.push('Accesso vietato o proprietà privata: serve un permesso');
     }
-    if (t.castle_type || /castello|torre|rocca/.test(text)) {
-      if (p.cat === 'rudere') reasons.push('Spesso su alture o dirupi: attenzione alle cadute');
+
+    const manual = p.wikidata && CURATED_RISK[p.wikidata];
+    if (manual) {
+      level = manual[0];
+      extra.unshift(manual[1]);
     }
-    return { level, label: RISK_LABELS[level], reasons };
+    return { level, label: RISK_LABELS[level], type: prof.label, hazards: [...extra, ...prof.hazards], tip: prof.tip, manual: !!manual };
   }
 
   function guessCat(text) {
@@ -316,9 +379,14 @@
   const norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
 
   function merge(lists) {
-    // Priorità: curata > wikidata > osm
+    // Priorità: curata > wikidata > osm.
+    // Per trovare i doppioni confronto ogni luogo solo con quelli della stessa zona
+    // (griglia di ~1 km), non con tutti: prima erano milioni di confronti e l'app si bloccava.
     const all = [];
     const byQid = new Map();
+    const grid = new Map();
+    const names = new Map();
+    const cell = (lat, lon) => Math.floor(lat * 100) + ':' + Math.floor(lon * 100);
     for (const list of lists) {
       for (const p of list) {
         if (p.wikidata && byQid.has(p.wikidata)) {
@@ -326,11 +394,24 @@
           ex.osm = ex.osm || p.osm; ex.tags = ex.tags || p.tags;
           continue;
         }
-        const dup = all.find(x => distM(x, p) < 400 && (norm(x.name) === norm(p.name) ||
-          norm(x.name).includes(norm(p.name)) || norm(p.name).includes(norm(x.name))));
+        const n = norm(p.name);
+        const ci = Math.floor(p.lat * 100), cj = Math.floor(p.lon * 100);
+        let dup = null;
+        for (let di = -1; di <= 1 && !dup; di++) {
+          for (let dj = -1; dj <= 1 && !dup; dj++) {
+            for (const x of grid.get((ci + di) + ':' + (cj + dj)) || []) {
+              const xn = names.get(x);
+              if ((xn === n || xn.includes(n) || n.includes(xn)) && distM(x, p) < 400) { dup = x; break; }
+            }
+          }
+        }
         if (dup) { dup.osm = dup.osm || p.osm; dup.tags = dup.tags || p.tags; continue; }
         p.sicily = inSicily(p.lat, p.lon);
         all.push(p);
+        names.set(p, n);
+        const k = cell(p.lat, p.lon);
+        if (!grid.has(k)) grid.set(k, []);
+        grid.get(k).push(p);
         if (p.wikidata) byQid.set(p.wikidata, p);
       }
     }

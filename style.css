@@ -90,6 +90,26 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .skeleton { height: 58px; margin: 0 10px 4px; border-radius: 12px; background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2)); background-size: 200% 100%; animation: sk 1.4s infinite linear; }
 @keyframes sk { to { background-position: -200% 0; } }
 
+/* ---------- Galleria foto ---------- */
+.hero.loading { background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2)); background-size: 200% 100%; animation: sk 1.4s infinite linear; }
+.gallery { background: #000; }
+.g-track { display: flex; height: 100%; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior-x: contain; }
+.g-track::-webkit-scrollbar { display: none; }
+.g-item { flex: 0 0 100%; height: 100%; scroll-snap-align: center; background: var(--surface-2); }
+.g-item img { display: block; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s; }
+.g-item img.ok { opacity: 1; }
+.g-nav { position: absolute; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: rgba(8,12,13,.6); color: #fff; backdrop-filter: blur(4px); }
+.g-nav.prev { left: 8px; }
+.g-nav.next { right: 8px; }
+.g-nav.next svg { transform: rotate(180deg); }
+.g-nav svg { width: 18px; height: 18px; }
+.g-count, .g-credit { position: absolute; bottom: 8px; padding: 3px 8px; border-radius: 999px; background: rgba(8,12,13,.65); color: #fff; font-size: 11.5px; pointer-events: none; font-variant-numeric: tabular-nums; }
+.g-count { right: 8px; }
+.g-credit { left: 8px; color: #cfd8da; }
+@media (hover: none) { .g-nav { display: none; } }
+.history .searching { display: flex; align-items: center; gap: 8px; }
+.history .searching::before { content: ""; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--faint); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+
 /* ---------- Livello di rischio ---------- */
 .risk { --r: #f2c14e; display: inline-flex; align-items: center; gap: 2px; color: var(--r); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
 .risk.r2 { --r: #f58b4c; }
@@ -105,7 +125,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .risk-title { font-size: 13px; font-weight: 600; color: var(--muted); }
 .risk-card .risk { font-size: 15px; }
 .risk-card .risk i { width: 7px; height: 16px; }
-.risk-why { margin: 8px 0 6px; font-size: 14px; line-height: 1.5; }
+.risk-type { margin: 8px 0 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+.risk-tip { display: flex; gap: 8px; margin: 10px 0 0; padding: 9px 11px; border-radius: 10px; background: color-mix(in srgb, var(--r) 12%, transparent); font-size: 13.5px; line-height: 1.45; color: var(--text); }
+.risk-tip svg { width: 16px; height: 16px; color: var(--r); margin-top: 2px; }
 .risk-card ul { margin: 0; padding-left: 18px; font-size: 13px; color: var(--muted); line-height: 1.55; }
 .risk-note { margin: 8px 0 0; font-size: 12px; color: var(--faint); }
 
@@ -160,6 +182,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
 /* ---------- Mappa: segnaposti e comandi ---------- */
 .leaflet-container { font: inherit; background: #0a0f11; }
+.tiles-dark { filter: invert(1) hue-rotate(180deg) brightness(.82) contrast(.9) saturate(.35); }
 .pin { background: none; border: 0; }
 .pin svg.p { width: 30px; height: 38px; stroke: none; filter: drop-shadow(0 2px 3px rgba(0,0,0,.5)); transition: transform .15s; transform-origin: 50% 100%; }
 .pin .body { fill: var(--c); stroke: #0d1214; stroke-width: 1.5; }

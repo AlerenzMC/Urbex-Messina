@@ -46,19 +46,22 @@
 
   // ---------- Mappa ----------
   const SICILY_VIEW = matchMedia('(max-width: 860px)').matches ? [[37.25, 14.1], 7] : [[37.55, 14.15], 8];
-  const map = L.map('map', { zoomControl: false, preferCanvas: true, worldCopyJump: true })
+  const map = L.map('map', { zoomControl: false, preferCanvas: true, worldCopyJump: true, maxZoom: 19, minZoom: 5 })
     .setView(...SICILY_VIEW);
   L.control.zoom({ position: 'bottomright' }).addTo(map);
-  const esri = (s, o = {}) => L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/${s}/MapServer/tile/{z}/{y}/{x}`,
-    { maxNativeZoom: 16, maxZoom: 19, ...o });
+  const esri = (s, o = {}) => L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/${s}/MapServer/tile/{z}/{y}/{x}`, o);
+  // Le scritte non vanno mai ingrandite oltre il loro zoom reale (diventerebbero enormi):
+  // ogni livello compare solo negli zoom in cui esiste davvero.
   const BASES = [
     L.layerGroup([
-      esri('Canvas/World_Dark_Gray_Base', { attribution: 'Esri, HERE, Garmin, &copy; OpenStreetMap' }),
-      esri('Canvas/World_Dark_Gray_Reference')
+      esri('Canvas/World_Dark_Gray_Base', { maxZoom: 16, attribution: 'Esri, HERE, Garmin, &copy; OpenStreetMap' }),
+      esri('Canvas/World_Dark_Gray_Reference', { maxZoom: 16 }),
+      // Da vicino: mappa stradale dettagliata, ricolorata in scuro, con scritte della misura giusta.
+      esri('World_Street_Map', { minZoom: 17, maxZoom: 19, className: 'tiles-dark', attribution: 'Esri, HERE, Garmin, &copy; OpenStreetMap' })
     ]),
     L.layerGroup([
-      esri('World_Imagery', { maxNativeZoom: 18, attribution: 'Esri, Maxar, Earthstar Geographics' }),
-      esri('Reference/World_Boundaries_and_Places', { maxNativeZoom: 18 })
+      esri('World_Imagery', { maxNativeZoom: 18, maxZoom: 19, attribution: 'Esri, Maxar, Earthstar Geographics' }),
+      esri('Reference/World_Boundaries_and_Places', { maxZoom: 18 })
     ])
   ];
   let baseIdx = 0;
@@ -73,6 +76,7 @@
 
   const cluster = L.markerClusterGroup({
     showCoverageOnHover: false, maxClusterRadius: 48, spiderfyDistanceMultiplier: 1.6,
+    chunkedLoading: true, chunkInterval: 120, chunkDelay: 30, removeOutsideVisibleBounds: true,
     iconCreateFunction: c => {
       const n = c.getChildCount();
       const s = n < 10 ? 34 : n < 50 ? 40 : 46;
@@ -107,23 +111,44 @@
       </button>`).join('');
   }
 
+  // Segnaposti: aggiorno solo quelli che cambiano (aggiunti o tolti), senza ricreare tutto
+  // a ogni fonte che arriva. Così l'apertura non scatta.
   const markers = new Map();
+  const byId = new Map();
   function render() {
     const list = visiblePlaces();
-    markers.clear();
-    cluster.clearLayers();
-    cluster.addLayers(list.map(p => {
+    const want = new Set(list.map(p => p.id));
+    const remove = [];
+    for (const [id, m] of markers) {
+      const p = byId.get(id);
+      if (!want.has(id) || !p || m._lat !== p.lat || m._lon !== p.lon) { remove.push(m); markers.delete(id); }
+    }
+    if (remove.length) cluster.removeLayers(remove);
+    const add = [];
+    for (const p of list) {
+      if (markers.has(p.id)) continue;
       const m = L.marker([p.lat, p.lon], { icon: pinIcon(p, p.id === openId), title: p.name, riseOnHover: true });
-      m.on('click', () => openPlace(p));
-      markers.set(p.id, m);
-      return m;
-    }));
+      m._lat = p.lat; m._lon = p.lon;
+      const id = p.id;
+      m.on('click', () => { const cur = byId.get(id); if (cur) openPlace(cur); });
+      markers.set(id, m);
+      add.push(m);
+    }
+    if (add.length) cluster.addLayers(add);
     const tot = areaPlaces().length;
     const sic = list.filter(p => p.sicily).length;
     $('#count').textContent = state.loaded || tot
       ? `${list.length === tot ? tot : `${list.length} di ${tot}`} luoghi · ${sic} in Sicilia` : 'Caricamento dei luoghi…';
     buildChips();
     renderList();
+  }
+
+  // Più aggiornamenti ravvicinati diventano un solo ridisegno.
+  let renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; render(); });
   }
 
   // ---------- Elenco ----------
@@ -220,7 +245,7 @@
   async function openPlace(p, { fromList = false } = {}) {
     const prev = openId;
     openId = p.id;
-    if (prev) { const m = markers.get(prev); const pp = state.places.find(x => x.id === prev); if (m && pp) m.setIcon(pinIcon(pp, false)); }
+    if (prev) { const m = markers.get(prev); const pp = byId.get(prev); if (m && pp) m.setIcon(pinIcon(pp, false)); }
     const mk = markers.get(p.id);
     if (mk) mk.setIcon(pinIcon(p, true));
 
@@ -231,9 +256,7 @@
     d.style.setProperty('--c', CAT_COLORS[p.cat]);
     d.innerHTML = `
       <button class="back" id="back">${svg(I.back)} Elenco</button>
-      <div class="hero ${p.image ? '' : 'noimg'}" id="hero">${p.image
-        ? `<img src="${esc(commonsThumb(p.image))}" alt="Foto di ${esc(p.name)}" onload="this.classList.add('ok')" onerror="this.parentNode.classList.add('noimg');this.remove()">`
-        : svg(ICONS[p.cat])}</div>
+      <div class="hero loading" id="hero" aria-busy="true"></div>
       <div class="d-head">
         <span class="kicker">${svg(ICONS[p.cat])}${esc(CATS[p.cat])}</span><span class="src">${esc(SOURCE_LABEL[p.source])}${dist}</span>
         <h2>${esc(p.name)}</h2>
@@ -246,9 +269,9 @@
         ${navigator.share ? `<button class="btn" id="share" aria-label="Condividi">${svg(I.share)}</button>` : ''}
       </div>
       <div class="nav">${navLinks(p).map(n => `<a class="btn ${n.cls || ''}" href="${esc(n.u)}" target="_blank" rel="noopener">${svg(n.i)}${n.l}</a>`).join('')}</div>
-      <section class="section">
+      <section class="section" id="hist-section">
         <h3>STORIA</h3>
-        <div id="history" class="history">${p.history ? `<p>${esc(p.history)}</p>` : ''}<p class="note" id="hist-loading">Cerco la storia su Wikipedia…</p></div>
+        <div id="history" class="history">${p.history ? `<p>${esc(p.history)}</p>` : ''}<p class="note searching" id="hist-loading">Cerco storia e foto…</p></div>
       </section>
       ${facts.length ? `<section class="section"><h3>DETTAGLI</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl></section>` : ''}
       <section class="section"><h3>FONTI</h3><div class="src-links">${sourceLinks(p)}</div></section>
@@ -276,51 +299,71 @@
       }, 450);
     });
 
-    const extra = await fetchHistory(p);
+    let info = null;
+    try { info = await findInfo(p); } catch (e) { console.warn(e); }
     if (openId !== p.id) return;
-    const box = $('#history');
+
+    // Foto: galleria se ne ho trovate, altrimenti niente riquadro.
+    const hero = $('#hero');
+    if (info && info.photos.length) renderGallery(hero, info.photos, p.name);
+    else hero.remove();
+
+    // Storia: solo se trovata davvero (o scritta a mano); altrimenti la sezione sparisce.
     const loading = $('#hist-loading'); if (loading) loading.remove();
-    if (extra && extra.text) {
-      box.insertAdjacentHTML('beforeend',
-        (extra.nearby ? `<p class="note">Dalla voce Wikipedia più vicina: <strong>${esc(extra.nearby)}</strong></p>` : '') +
-        extra.text.split(/\n+/).filter(Boolean).map(s => `<p>${esc(s)}</p>`).join('') +
-        `<a class="more" href="${esc(extra.url)}" target="_blank" rel="noopener">Leggi tutto su Wikipedia ${svg(I.ext)}</a>`);
-      if (!p.image && extra.image && !extra.nearby) {
-        const h = $('#hero');
-        h.classList.remove('noimg');
-        h.innerHTML = `<img src="${esc(extra.image)}" alt="Foto di ${esc(p.name)}" onload="this.classList.add('ok')">`;
-      }
+    if (info && info.text) {
+      $('#history').insertAdjacentHTML('beforeend',
+        info.text.text.split(/\n+/).filter(Boolean).map(s => `<p>${esc(s)}</p>`).join('') +
+        `<a class="more" href="${esc(info.text.url)}" target="_blank" rel="noopener">Leggi tutto su Wikipedia ${svg(I.ext)}</a>`);
     } else if (!p.history) {
-      box.insertAdjacentHTML('beforeend', '<p class="note">Le fonti aperte non riportano ancora una storia per questo luogo. Prova "Cerca sul web" qui sotto per racconti e foto di altri esploratori.</p>');
+      $('#hist-section').remove();
+    }
+  }
+
+  function renderGallery(el, photos, name) {
+    el.classList.remove('loading');
+    el.removeAttribute('aria-busy');
+    el.classList.add('gallery');
+    el.innerHTML = `<div class="g-track">${photos.map((f, i) =>
+      `<a class="g-item" href="${esc(f.page)}" target="_blank" rel="noopener" aria-label="Foto ${i + 1} di ${photos.length}, apri su Wikimedia Commons">
+        <img src="${esc(f.src)}" alt="Foto di ${esc(name)}" loading="${i ? 'lazy' : 'eager'}" onload="this.classList.add('ok')" onerror="this.closest('.g-item').remove()">
+      </a>`).join('')}</div>
+      ${photos.length > 1 ? `<button class="g-nav prev" aria-label="Foto precedente">${svg(I.back)}</button>
+      <button class="g-nav next" aria-label="Foto successiva">${svg(I.back)}</button>
+      <span class="g-count">1 / ${photos.length}</span>` : ''}
+      <span class="g-credit">Wikimedia Commons</span>`;
+    const track = el.querySelector('.g-track');
+    const count = el.querySelector('.g-count');
+    const go = d => track.scrollBy({ left: d * track.clientWidth, behavior: 'smooth' });
+    if (count) {
+      el.querySelector('.prev').onclick = () => go(-1);
+      el.querySelector('.next').onclick = () => go(1);
+      track.addEventListener('scroll', () => {
+        const n = track.querySelectorAll('.g-item').length;
+        count.textContent = `${Math.min(n, Math.round(track.scrollLeft / track.clientWidth) + 1)} / ${n}`;
+      }, { passive: true });
     }
   }
 
   function riskCard(r) {
-    const why = { 1: 'Pericoli limitati, ma servono comunque attenzione e scarpe adatte.',
-      2: 'Pericoli concreti di crolli o cadute: mai da soli, casco e torcia consigliati.',
-      3: 'Pericoli gravi (pozzi, gallerie, strutture instabili): sconsigliato entrare.' }[r.level];
     return `<div class="risk-card r${r.level}">
       <div class="risk-top">
         <span class="risk-title">Livello di rischio</span>
         ${riskMeter(r)}
       </div>
-      <p class="risk-why">${why}</p>
-      <ul>${r.reasons.map(s => `<li>${esc(s)}</li>`).join('')}</ul>
-      <p class="risk-note">${r.manual ? 'Valutazione della selezione curata.' : 'Stima automatica in base al tipo di luogo e alle fonti, non a un sopralluogo.'}</p>
+      <p class="risk-type">Pericoli tipici · ${esc(r.type)}</p>
+      <ul>${r.hazards.map(s => `<li>${esc(s)}</li>`).join('')}</ul>
+      <p class="risk-tip">${svg(I.warn)}<span>${esc(r.tip)}</span></p>
+      <p class="risk-note">${r.manual ? 'Livello valutato a mano per questo luogo.' : 'Stima automatica in base al tipo di luogo e alle fonti, non a un sopralluogo.'}</p>
     </div>`;
   }
 
   function closePlace() {
     const prev = openId;
     openId = null;
-    if (prev) { const m = markers.get(prev); const pp = state.places.find(x => x.id === prev); if (m && pp) m.setIcon(pinIcon(pp, false)); }
+    if (prev) { const m = markers.get(prev); const pp = byId.get(prev); if (m && pp) m.setIcon(pinIcon(pp, false)); }
     $('#detail').hidden = true;
     $('#browse').hidden = false;
     renderList();
-  }
-
-  function commonsThumb(url) {
-    return url.replace(/^http:/, 'https:') + (url.includes('?') ? '&' : '?') + 'width=800';
   }
 
   function sourceLinks(p) {
@@ -346,42 +389,161 @@
     return out;
   }
 
-  const histCache = new Map();
-  async function fetchHistory(p) {
-    if (histCache.has(p.id)) return histCache.get(p.id);
-    let wiki = p.wiki, nearby = false;
-    try {
-      if (!wiki && p.wikidata) {
-        const j = await (await fetch(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${p.wikidata}&props=sitelinks&sitefilter=itwiki|enwiki&format=json&origin=*`)).json();
-        const s = (j.entities && j.entities[p.wikidata] && j.entities[p.wikidata].sitelinks) || {};
-        if (s.itwiki) wiki = { lang: 'it', title: s.itwiki.title };
-        else if (s.enwiki) wiki = { lang: 'en', title: s.enwiki.title };
-      }
-      if (!wiki) {
-        // Nessuna voce propria: uso la voce Wikipedia più vicina, se è a meno di 400 m.
-        const g = await (await fetch(`https://it.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${p.lat}|${p.lon}&gsradius=800&gslimit=5&format=json&origin=*`)).json();
-        const hit = ((g.query && g.query.geosearch) || []).find(h => h.dist < 400);
-        if (hit) { wiki = { lang: 'it', title: hit.title }; nearby = hit.title; }
-      }
-      if (!wiki) { histCache.set(p.id, null); return null; }
-      const api = `https://${wiki.lang}.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1` +
-        `&prop=extracts|pageimages&explaintext=1&exsectionformat=wiki&piprop=thumbnail&pithumbsize=800&titles=${encodeURIComponent(wiki.title)}`;
-      const r = await fetch(api);
-      if (!r.ok) throw new Error(r.status);
-      const page = Object.values((await r.json()).query.pages)[0];
-      if (!page || page.missing != null) throw new Error('voce mancante');
-      const res = {
-        text: pickHistory(page.extract || ''),
-        url: `https://${wiki.lang}.wikipedia.org/wiki/${encodeURIComponent(page.title.replace(/ /g, '_'))}`,
-        image: page.thumbnail && page.thumbnail.source,
-        nearby
+  /* ---------- Ricerca di storia e foto ----------
+     Regola: si mostra solo ciò che riguarda DAVVERO questo luogo. Un risultato viene accettato
+     solo se il nome corrisponde e la posizione è vicina; mai la "voce più vicina".
+     Fonti: Wikidata, Wikipedia (it, en), Wikimedia Commons, tag di OpenStreetMap. */
+  const GENERIC = new Set(('casa case villa villino chiesa stazione fermata borgo torre castello palazzo masseria rudere ruderi ' +
+    'mulino casale baglio vecchia vecchio antica antico santa santo san maria di del della dello dei degli delle la il lo le gli ' +
+    'ex e ed in al alla allo ai sul sulla abbandonato abbandonata abbandonati ferroviaria ferroviario caserma scuola ospedale ' +
+    'colonia tonnara miniera cava ponte fontana cappella convento monastero grotta deposito magazzino edificio contrada ' +
+    'cascina fattoria podere complesso centrale fabbrica the of old').split(' '));
+  const words = s => norm(s).replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const keyWords = name => words(name).filter(w => w.length >= 3 && !GENERIC.has(w));
+  // Il titolo trovato corrisponde al nome del luogo?
+  function nameMatches(name, title) {
+    const kn = keyWords(name), tw = new Set(words(title));
+    if (kn.length) return kn.every(w => tw.has(w));
+    return words(name).join(' ') === words(title).join(' ');
+  }
+  const api = (host, params) => fetch(`https://${host}/w/api.php?format=json&origin=*&${new URLSearchParams(params)}`)
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+  const isPhoto = t => /\.(jpe?g|png|webp|tiff?)$/i.test(t || '');
+
+  // Cache su telefono: una ricerca fatta resta valida 30 giorni.
+  const INFO_KEY = 'urbex-info-v1', INFO_TTL = 30 * 864e5;
+  let infoStore = {};
+  try { infoStore = JSON.parse(localStorage.getItem(INFO_KEY)) || {}; } catch { infoStore = {}; }
+  function saveInfo(id, data) {
+    infoStore[id] = { t: Date.now(), d: data };
+    const ids = Object.keys(infoStore);
+    if (ids.length > 400) ids.sort((a, b) => infoStore[a].t - infoStore[b].t).slice(0, ids.length - 400).forEach(k => delete infoStore[k]);
+    try { localStorage.setItem(INFO_KEY, JSON.stringify(infoStore)); } catch { /* spazio pieno */ }
+  }
+
+  // Dati di uno o più elementi Wikidata: voci Wikipedia, foto, categoria Commons, coordinate.
+  async function wikidataEntities(ids) {
+    const j = await api('www.wikidata.org', { action: 'wbgetentities', ids: ids.join('|'), props: 'claims|sitelinks', sitefilter: 'itwiki|enwiki|commonswiki' });
+    return Object.values(j.entities || {}).map(e => {
+      const c = e.claims || {};
+      const val = k => c[k] && c[k][0] && c[k][0].mainsnak.datavalue && c[k][0].mainsnak.datavalue.value;
+      const coord = val('P625');
+      const s = e.sitelinks || {};
+      return {
+        id: e.id,
+        lat: coord && coord.latitude, lon: coord && coord.longitude,
+        images: (c.P18 || []).map(x => x.mainsnak.datavalue && x.mainsnak.datavalue.value).filter(Boolean),
+        commonsCat: val('P373') || (s.commonswiki && /^Category:/.test(s.commonswiki.title) ? s.commonswiki.title.slice(9) : null),
+        wiki: s.itwiki ? { lang: 'it', title: s.itwiki.title } : s.enwiki ? { lang: 'en', title: s.enwiki.title } : null
       };
-      histCache.set(p.id, res);
-      return res;
-    } catch (e) {
-      console.warn('Storia non disponibile', e);
-      return null;
+    });
+  }
+
+  // Cerca su Wikipedia una voce col nome giusto e coordinate entro 3 km.
+  async function searchWikipedia(lang, p) {
+    const j = await api(`${lang}.wikipedia.org`, {
+      action: 'query', generator: 'search', gsrsearch: p.name, gsrlimit: 8, gsrnamespace: 0,
+      prop: 'coordinates|pageprops', ppprop: 'wikibase_item', redirects: 1
+    });
+    const pages = Object.values((j.query && j.query.pages) || {}).sort((a, b) => a.index - b.index);
+    for (const pg of pages) {
+      const c = pg.coordinates && pg.coordinates[0];
+      if (c && distM(p, { lat: c.lat, lon: c.lon }) < 3000 && nameMatches(p.name, pg.title)) {
+        return { lang, title: pg.title, wikidata: pg.pageprops && pg.pageprops.wikibase_item };
+      }
     }
+    return null;
+  }
+
+  // Cerca su Wikidata un elemento col nome giusto e coordinate entro 1 km.
+  async function searchWikidata(p) {
+    const j = await api('www.wikidata.org', { action: 'wbsearchentities', search: p.name, language: 'it', uselang: 'it', limit: 7, type: 'item' });
+    const ids = (j.search || []).filter(s => nameMatches(p.name, s.label || '')).map(s => s.id);
+    if (!ids.length) return null;
+    const ents = await wikidataEntities(ids);
+    return ents.find(e => e.lat != null && distM(p, e) < 1000) || null;
+  }
+
+  async function wikiText(w) {
+    const j = await api(`${w.lang}.wikipedia.org`, {
+      action: 'query', redirects: 1, prop: 'extracts|pageimages', explaintext: 1, exsectionformat: 'wiki',
+      piprop: 'name', titles: w.title
+    });
+    const pg = Object.values(j.query.pages)[0];
+    if (!pg || pg.missing != null || !pg.extract) return null;
+    return {
+      text: pickHistory(pg.extract),
+      url: `https://${w.lang}.wikipedia.org/wiki/${encodeURIComponent(pg.title.replace(/ /g, '_'))}`,
+      lang: w.lang, image: pg.pageimage || null
+    };
+  }
+
+  // Foto da Wikimedia Commons, con miniatura e pagina dell'autore/licenza.
+  async function commonsFiles(params) {
+    const j = await api('commons.wikimedia.org', { action: 'query', prop: 'imageinfo|coordinates', iiprop: 'url', iiurlwidth: 1000, ...params });
+    return Object.values((j.query && j.query.pages) || {}).sort((a, b) => (a.index || 0) - (b.index || 0))
+      .filter(pg => isPhoto(pg.title) && pg.imageinfo)
+      .map(pg => ({ file: pg.title.replace(/^File:/, ''), src: pg.imageinfo[0].thumburl, page: pg.imageinfo[0].descriptionurl, coord: pg.coordinates && pg.coordinates[0] }));
+  }
+  const fileInfo = names => names.length ? commonsFiles({ titles: names.map(n => 'File:' + n).join('|') }) : [];
+
+  async function findInfo(p) {
+    const cached = infoStore[p.id];
+    if (cached && Date.now() - cached.t < INFO_TTL) return cached.d;
+    const safe = pr => pr.catch(e => { console.warn('ricerca', e.message); return null; });
+    const t = p.tags || {};
+
+    // 1) Identità del luogo: elemento Wikidata e voce Wikipedia
+    let ent = null, wiki = p.wiki || null;
+    const qid = p.wikidata || (t.wikidata && /^Q\d+$/.test(t.wikidata) ? t.wikidata : null);
+    if (qid) ent = (await safe(wikidataEntities([qid])) || [])[0] || null;
+    if (!wiki && ent && ent.wiki) wiki = ent.wiki;
+    if (!wiki) wiki = await safe(searchWikipedia('it', p)) || await safe(searchWikipedia('en', p));
+    if (!ent && wiki && wiki.wikidata) ent = (await safe(wikidataEntities([wiki.wikidata])) || [])[0] || null;
+    if (!ent && !wiki) {
+      ent = await safe(searchWikidata(p));
+      if (ent && ent.wiki) wiki = ent.wiki;
+    }
+
+    // 2) Testo
+    const text = wiki ? await safe(wikiText(wiki)) : null;
+
+    // 3) Foto: tutte le fonti in parallelo, poi tolgo i doppioni
+    const named = [];
+    if (p.image) named.push(decodeURIComponent(p.image.split('/').pop()).replace(/_/g, ' '));
+    if (ent) named.push(...ent.images);
+    if (text && text.image) named.push(text.image.replace(/_/g, ' '));
+    const osmImg = t.image || '';
+    const osmCommons = t.wikimedia_commons || '';
+    if (/^File:/i.test(osmCommons)) named.push(osmCommons.slice(5));
+    const m = /commons\.wikimedia\.org\/wiki\/File:([^?#]+)/.exec(osmImg);
+    if (m) named.push(decodeURIComponent(m[1]).replace(/_/g, ' '));
+    const cat = (ent && ent.commonsCat) || (/^Category:/i.test(osmCommons) ? osmCommons.slice(9) : null);
+    const kw = keyWords(p.name);
+
+    const [fromNames, fromCat, fromGeo, fromSearch] = await Promise.all([
+      safe(fileInfo([...new Set(named.filter(isPhoto))].slice(0, 10))),
+      cat ? safe(commonsFiles({ generator: 'categorymembers', gcmtitle: 'Category:' + cat, gcmtype: 'file', gcmlimit: 12 })) : null,
+      // Foto scattate entro 400 m il cui nome contiene il nome del luogo
+      kw.length ? safe(commonsFiles({ generator: 'geosearch', ggscoord: `${p.lat}|${p.lon}`, ggsradius: 400, ggsnamespace: 6, ggslimit: 50 })
+        .then(list => list.filter(f => nameMatches(p.name, f.file.replace(/\.[a-z]+$/i, ''))))) : null,
+      // Ricerca per nome su Commons, accettata solo se la foto ha coordinate entro 3 km
+      safe(commonsFiles({ generator: 'search', gsrsearch: `"${p.name}"`, gsrnamespace: 6, gsrlimit: 15 })
+        .then(list => list.filter(f => f.coord && distM(p, { lat: f.coord.lat, lon: f.coord.lon }) < 3000)))
+    ]);
+    const photos = [];
+    const seen = new Set();
+    for (const f of [...(fromNames || []), ...(fromCat || []), ...(fromGeo || []), ...(fromSearch || [])]) {
+      if (!f.src || seen.has(f.file)) continue;
+      seen.add(f.file);
+      photos.push({ src: f.src, page: f.page });
+      if (photos.length >= 8) break;
+    }
+    if (!photos.length && /^https:\/\/.+\.(jpe?g|png|webp)$/i.test(osmImg)) photos.push({ src: osmImg, page: osmImg });
+
+    const res = { text: text && text.text ? text : null, photos };
+    saveInfo(p.id, res);
+    return res;
   }
 
   // ---------- Finestra fonti ----------
@@ -395,7 +557,7 @@
       const s = state.sources[k];
       const st = !s ? '<b class="wait">in attesa…</b>' : s.ok ? `<b class="ok">${s.n} luoghi</b>` : '<b class="ko">non raggiungibile, uso i dati precedenti</b>';
       return `<li><div class="row">${n}${st}</div><span>${d}</span></li>`;
-    }).join('') + '<li><div class="row">Wikipedia</div><span>Storia e foto, caricate quando apri un luogo.</span></li>';
+    }).join('') + '<li><div class="row">Wikipedia e Wikimedia Commons</div><span>Storia e foto, cercate quando apri un luogo. Si mostrano solo se riguardano proprio quel luogo (stesso nome e posizione vicina).</span></li>';
     $('#last-update').textContent = state.updated ? 'Ultimo aggiornamento: ' + new Date(state.updated).toLocaleString('it-IT') : '';
   }
   $('#btn-info').onclick = () => { renderInfo(); $('#info').showModal(); };
@@ -445,7 +607,7 @@
 
   $('#list-body').addEventListener('click', e => {
     const li = e.target.closest('li[data-id]'); if (!li) return;
-    const p = state.places.find(x => x.id === li.dataset.id);
+    const p = byId.get(li.dataset.id);
     if (p) openPlace(p, { fromList: true });
   });
 
@@ -491,16 +653,18 @@
         onUpdate: data => {
           state.places = data.places; state.sources = data.sources || {}; state.updated = data.updated;
           state.loaded = !data.partial;
+          byId.clear();
+          for (const p of state.places) byId.set(p.id, p);
           // Appena ci sono luoghi da mostrare tolgo l'avviso: il resto arriva in silenzio.
           if (state.places.length && $('#toast').classList.contains('busy') && !force) $('#toast').classList.remove('show', 'busy');
-          if (openId && !state.places.some(p => p.id === openId)) closePlace();
-          render();
+          if (openId && !byId.has(openId)) closePlace();
+          scheduleRender();
           if ($('#info').open) renderInfo();
         }
       });
       state.loaded = true;
       if (data && data.updated) state.updated = data.updated;
-      render();
+      scheduleRender();
       if ($('#info').open) renderInfo();
       const failed = Object.entries(state.sources).filter(([, s]) => !s.ok).map(([k]) => SOURCE_LABEL[k]);
       if (force) {

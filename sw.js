@@ -1,6 +1,6 @@
 /* Service worker: fa aprire l'app subito (anche con poca rete) e tiene in memoria
    i pezzi di mappa già visti. I dati dei luoghi hanno una cache propria in app. */
-const VERSION = 'urbex-v2';
+const VERSION = 'urbex-v3';
 const SHELL = `${VERSION}-shell`;
 const TILES = `${VERSION}-tiles`;
 const MAX_TILES = 1500;
