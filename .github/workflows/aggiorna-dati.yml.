@@ -1,0 +1,35 @@
+# Ogni lunedì scarica da OpenStreetMap i luoghi abbandonati della Sicilia
+# e aggiorna data/osm-sicilia.json nel sito. Si può lanciare anche a mano
+# dalla scheda "Actions" del repository.
+name: Aggiorna dati OSM
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  aggiorna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scarica i dati
+        run: python update_osm.py
+      - name: Salva se sono cambiati
+        run: |
+          if git diff --quiet -- data/osm-sicilia.json; then
+            echo "Nessuna novità"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+            git add data/osm-sicilia.json
+            git commit -m "Aggiorna dati OpenStreetMap"
+            git push
+          fi
