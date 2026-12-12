@@ -1,0 +1,390 @@
+/* Raccolta dati: scarica i luoghi abbandonati da fonti aperte, li unisce,
+   toglie i doppioni e li salva in cache per 24 ore. */
+(function () {
+  'use strict';
+
+  const CACHE_KEY = 'urbex-places-v3';
+  const CACHE_TTL = 24 * 60 * 60 * 1000;
+
+  // Contorno approssimato della Sicilia (lat, lon) + isole minori.
+  const SICILY_POLY = [
+    [38.35, 12.30], [38.30, 12.85], [38.22, 13.35], [38.10, 14.00], [38.22, 14.75],
+    [38.35, 15.25], [38.32, 15.645], [38.18, 15.585], [38.00, 15.48], [37.80, 15.33],
+    [37.50, 15.15], [37.05, 15.38], [36.60, 15.20], [36.60, 14.40], [37.00, 14.10],
+    [37.20, 13.50], [37.45, 13.00], [37.60, 12.50], [37.80, 12.33], [38.05, 12.40]
+  ];
+  const SICILY_ISLANDS = [ // [sud, ovest, nord, est]
+    [38.30, 14.30, 38.85, 15.30], // Eolie
+    [37.85, 11.90, 38.10, 12.45], // Egadi
+    [36.70, 11.90, 36.85, 12.10], // Pantelleria
+    [35.40, 12.30, 35.90, 12.90], // Pelagie
+    [38.66, 13.12, 38.74, 13.24]  // Ustica
+  ];
+
+  function inSicily(lat, lon) {
+    for (const [s, w, n, e] of SICILY_ISLANDS) if (lat >= s && lat <= n && lon >= w && lon <= e) return true;
+    let inside = false;
+    for (let i = 0, j = SICILY_POLY.length - 1; i < SICILY_POLY.length; j = i++) {
+      const [yi, xi] = SICILY_POLY[i], [yj, xj] = SICILY_POLY[j];
+      if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
+  // Luoghi scelti a mano, con una breve storia. Le coordinate arrivano da Wikidata.
+  const BORGO_ELCS = 'Uno dei borghi rurali costruiti tra il 1939 e il 1943 dall\'Ente di Colonizzazione del Latifondo Siciliano, ' +
+    'pensati come centri di servizio (chiesa, scuola, caserma, ufficio postale) per i contadini dei latifondi. ' +
+    'Con la guerra e la riforma agraria la colonizzazione non decollò e molti borghi si svuotarono: oggi restano edifici ' +
+    'razionalisti in mezzo alla campagna, spesso in degrado.';
+  const CURATED = [
+    { qid: 'Q3642543', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q3642482', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q2694971', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q3642509', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q112166507', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q18461795', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q24936770', cat: 'borgo', history: BORGO_ELCS, risk: [1, 'Edifici in degrado ma bassi e all\'aperto: attenzione a solai e tetti'] },
+    { qid: 'Q3697109', cat: 'borgo', risk: [1, 'Opera d\'arte percorribile all\'aperto; terreno irregolare'], history: 'Opera di land art di Alberto Burri costruita sulle macerie di Gibellina vecchia, distrutta dal terremoto del Belice del 1968: le rovine sono state cementate seguendo il tracciato delle vecchie strade. I lavori iniziarono nel 1984 e l\'opera fu completata nel 2015.' },
+    { qid: 'Q3748403', cat: 'industria', risk: [2, 'Rudere bruciato e recintato: rischio crolli di muri e archi'], history: 'Grande fornace per laterizi sulla spiaggia di Sampieri (Scicli), costruita all\'inizio del Novecento e distrutta da un incendio nel 1924. Il rudere è uno dei simboli dell\'archeologia industriale siciliana.' },
+    { qid: 'Q16607290', cat: 'industria', risk: [3, 'Miniera: pozzi, gallerie e gas. Non entrare nel sottosuolo'], history: 'Miniera di zolfo dell\'entroterra ennese, oggi dismessa. Faceva parte del grande bacino zolfifero siciliano, che tra Ottocento e Novecento fu tra i primi produttori al mondo.' },
+    { qid: 'Q52285', cat: 'borgo', risk: [2, 'Centro storico franato: visitabile solo con percorsi guidati'], history: 'Il centro storico di Craco (Basilicata) fu evacuato dopo la frana del 1963 ed è oggi una delle città fantasma più famose d\'Italia, set di molti film.' },
+    { qid: 'Q3687478', cat: 'borgo', risk: [2, 'Edifici vandalizzati e pericolanti'], history: 'Negli anni \'60 l\'imprenditore Mario Bagno demolì il borgo di Consonno (Lecco) per farne una "città dei balocchi". Una frana nel 1976 interruppe la strada d\'accesso e il progetto fu abbandonato.' },
+    { qid: 'Q2407749', cat: 'borgo', risk: [1, 'Borgo in parte recuperato; case non restaurate pericolanti'], history: 'Borgo calabrese arroccato sotto una rupe a forma di mano, spopolato nel corso del Novecento dopo terremoti ed emigrazione.' },
+    { qid: 'Q54643', cat: 'borgo', risk: [2, 'Paese abbandonato dopo alluvioni: case pericolanti e frane'], history: 'Il vecchio paese di Roghudi (Calabria) fu abbandonato dopo le alluvioni dei primi anni \'70; gli abitanti furono trasferiti sulla costa.' }
+  ];
+
+  const CATS = {
+    borgo: 'Borghi e paesi',
+    stazione: 'Stazioni e ferrovie',
+    industria: 'Industrie e miniere',
+    edificio: 'Edifici',
+    rudere: 'Ruderi',
+    altro: 'Altro'
+  };
+
+  /* ---------- Livello di rischio ----------
+     Stima indicativa (1 moderato, 2 elevato, 3 critico) calcolata dal tipo di luogo e
+     dalle informazioni delle fonti. Non sostituisce un sopralluogo. */
+  const RISK_LABELS = { 1: 'Moderato', 2: 'Elevato', 3: 'Critico' };
+  const CURATED_RISK = Object.fromEntries(CURATED.filter(c => c.risk).map(c => [c.qid, c.risk]));
+
+  function riskOf(p) {
+    if (p.wikidata && CURATED_RISK[p.wikidata]) {
+      const [level, note] = CURATED_RISK[p.wikidata];
+      return { level, label: RISK_LABELS[level], reasons: [note], manual: true };
+    }
+    const t = p.tags || {};
+    const text = [p.name, p.desc, (p.types || []).join(' '), p.history].join(' ').toLowerCase();
+    const reasons = [];
+    let level;
+
+    // Base: il tipo di luogo
+    switch (p.cat) {
+      case 'borgo': level = 1; reasons.push('Paese o borgo all\'aperto: pericoli soprattutto dentro le case'); break;
+      case 'stazione': level = 1; reasons.push('Piccolo edificio ferroviario; la linea vicina potrebbe essere ancora attiva'); break;
+      case 'industria': level = 2; reasons.push('Area industriale: macchinari, vasche, possibile amianto'); break;
+      case 'edificio': level = 2; reasons.push('Edificio chiuso: solai, scale e coperture possono cedere'); break;
+      case 'rudere': level = 2; reasons.push('Struttura in rovina: rischio crolli e cadute di materiale'); break;
+      default: level = 1; reasons.push('Tipo di luogo non classificato: valuta sul posto');
+    }
+
+    // Fattori che alzano il livello
+    // Miniera solo se è il luogo stesso (nome che inizia così, o descrizione di un sito industriale),
+    // non una chiesa o una casa che si chiama "della Zolfara".
+    const name = (p.name || '').toLowerCase();
+    const mineWords = /^(ex\s+)?(miniera|cava|zolfara|solfara|pozzo)\b/;
+    const mineDesc = p.cat === 'industria' && /miniera|zolf|solfar|\bcava\b|\bmine\b/.test([p.desc, (p.types || []).join(' ')].join(' ').toLowerCase());
+    if (mineWords.test(name) || mineDesc || /mineshaft|adit/.test(t['abandoned:man_made'] || t.man_made || '')) {
+      level = 3; reasons.push('Miniera o cava: pozzi, gallerie e gas');
+    }
+    if (/terremoto|sism|frana|alluvion|crollat|diruta|distrutt/.test(text)) {
+      level = Math.max(level, 2); reasons.push('Abbandonato dopo terremoto, frana o alluvione');
+    }
+    if (/ospedale|sanatorio|manicomio|ospizio|fabbrica|cementific|centrale|stabiliment/.test(text)) {
+      level = Math.max(level, 2); reasons.push('Grande struttura su più piani');
+    }
+    const cond = t['building:condition'] || t.condition || '';
+    if (/ruin|dilapidat|bad|poor|collaps/.test(cond)) { level = Math.min(3, level + 1); reasons.push('Segnato come in pessime condizioni'); }
+    if (t.hazard || /pericol|amianto|asbest/.test((t.description || '') + ' ' + (t.note || ''))) {
+      level = 3; reasons.push('Pericolo segnalato dalle fonti' + (t.hazard ? ` (${t.hazard})` : ''));
+    }
+    if (/^(private|no)$/.test(t.access || '')) {
+      level = Math.max(level, 2); reasons.push('Accesso vietato o proprietà privata: serve un permesso');
+    }
+    if (t.castle_type || /castello|torre|rocca/.test(text)) {
+      if (p.cat === 'rudere') reasons.push('Spesso su alture o dirupi: attenzione alle cadute');
+    }
+    return { level, label: RISK_LABELS[level], reasons };
+  }
+
+  function guessCat(text) {
+    const t = (text || '').toLowerCase();
+    if (/stazione|fermata|ferrovi|railway|casello/.test(t)) return 'stazione';
+    if (/borgo|paese|villaggio|città fantasma|ghost|frazione|vecchia|diruta|abitato/.test(t)) return 'borgo';
+    if (/miniera|zolf|fornace|fabbrica|stabiliment|industr|cementific|mulino|tonnara|cava|centrale|works|mine/.test(t)) return 'industria';
+    if (/teatro|cinema|ospedale|sanatorio|manicomio|colonia|albergo|hotel|scuola|villa|palazzo|caserma|carcere|chiesa|convento|museo|cimitero/.test(t)) return 'edificio';
+    if (/rudere|ruins|rovin|castello|torre/.test(t)) return 'rudere';
+    return 'altro';
+  }
+
+  async function fetchJSON(url, opts = {}, timeoutMs = 45000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...opts, signal: ctrl.signal });
+      if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+      return await res.json();
+    } finally { clearTimeout(timer); }
+  }
+
+  function parsePoint(wkt) {
+    const m = /Point\(([-\d.eE]+) ([-\d.eE]+)\)/.exec(wkt || '');
+    return m ? { lon: +m[1], lat: +m[2] } : null;
+  }
+
+  async function sparql(query) {
+    const url = 'https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query);
+    const json = await fetchJSON(url, { headers: { Accept: 'application/sparql-results+json' } }, 60000);
+    return json.results.bindings;
+  }
+
+  // --- Fonte 1: Wikidata (tutta Italia) ---
+  async function fromWikidata() {
+    const q = `
+      SELECT ?i ?iLabel ?iDescription ?c ?img ?itw ?enw ?instLabel WHERE {
+        { ?i wdt:P5817 ?s. VALUES ?s { wd:Q63065035 wd:Q56651571 wd:Q104664889 } }
+        UNION { VALUES ?t { wd:Q74047 wd:Q350895 wd:Q106765618 } ?i wdt:P31 ?t. }
+        ?i wdt:P17 wd:Q38; wdt:P625 ?c.
+        OPTIONAL { ?i wdt:P18 ?img }
+        OPTIONAL { ?i wdt:P31 ?inst }
+        OPTIONAL { ?itw schema:about ?i; schema:isPartOf <https://it.wikipedia.org/> }
+        OPTIONAL { ?enw schema:about ?i; schema:isPartOf <https://en.wikipedia.org/> }
+        SERVICE wikibase:label { bd:serviceParam wikibase:language "it,en". }
+      }`;
+    return groupWikidata(await sparql(q), 'wikidata');
+  }
+
+  // --- Fonte 2: lista curata (coordinate e foto da Wikidata) ---
+  async function fromCurated() {
+    const values = CURATED.map(c => 'wd:' + c.qid).join(' ');
+    const q = `
+      SELECT ?i ?iLabel ?iDescription ?c ?img ?itw ?enw ?instLabel WHERE {
+        VALUES ?i { ${values} }
+        ?i wdt:P625 ?c.
+        OPTIONAL { ?i wdt:P18 ?img }
+        OPTIONAL { ?i wdt:P31 ?inst }
+        OPTIONAL { ?itw schema:about ?i; schema:isPartOf <https://it.wikipedia.org/> }
+        OPTIONAL { ?enw schema:about ?i; schema:isPartOf <https://en.wikipedia.org/> }
+        SERVICE wikibase:label { bd:serviceParam wikibase:language "it,en". }
+      }`;
+    const places = groupWikidata(await sparql(q), 'curated');
+    for (const p of places) {
+      const c = CURATED.find(x => x.qid === p.wikidata);
+      if (c) { p.cat = c.cat; p.history = c.history; }
+    }
+    return places;
+  }
+
+  function groupWikidata(rows, source) {
+    const byId = new Map();
+    for (const r of rows) {
+      const qid = r.i.value.split('/').pop();
+      const pt = parsePoint(r.c && r.c.value);
+      if (!pt) continue;
+      let p = byId.get(qid);
+      if (!p) {
+        p = {
+          id: 'wd:' + qid, wikidata: qid, source,
+          name: r.iLabel ? r.iLabel.value.charAt(0).toUpperCase() + r.iLabel.value.slice(1) : qid,
+          desc: r.iDescription ? r.iDescription.value : '',
+          lat: pt.lat, lon: pt.lon,
+          image: r.img ? r.img.value : null,
+          wiki: r.itw ? { lang: 'it', title: decodeURIComponent(r.itw.value.split('/wiki/')[1]) }
+              : r.enw ? { lang: 'en', title: decodeURIComponent(r.enw.value.split('/wiki/')[1]) } : null,
+          types: []
+        };
+        byId.set(qid, p);
+      }
+      if (r.instLabel && !p.types.includes(r.instLabel.value)) p.types.push(r.instLabel.value);
+    }
+    return [...byId.values()].map(p => {
+      p.cat = guessCat(p.name + ' ' + p.desc + ' ' + p.types.join(' '));
+      return p;
+    });
+  }
+
+  // --- Fonte 3: OpenStreetMap (solo Sicilia, per avere più dettaglio) ---
+  const OVERPASS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+  ];
+
+  async function fromOSM(onPartial) {
+    const b = '(35.4,11.9,38.85,15.7)';
+    const sel = [
+      '["abandoned"="yes"]', '["building"="ruins"]', '["ruins"="yes"]',
+      '["abandoned:building"]', '["disused:building"]',
+      '["abandoned:railway"="station"]', '["railway"="abandoned_station"]',
+      '["abandoned:amenity"]', '["disused:amenity"]', '["abandoned:man_made"]',
+      '["historic"="ruins"]'
+    ];
+    // 1) istantanea locale data/osm-sicilia.json (aggiornata con update_osm.py): veloce.
+    const byId = new Map();
+    let snapOk = false;
+    try {
+      const snap = await fetchJSON('data/osm-sicilia.json', { cache: 'no-cache' }, 20000);
+      for (const el of snap.elements || []) byId.set(el.type + el.id, el);
+      snapOk = byId.size > 0;
+      if (snapOk && onPartial) onPartial(normalizeOSM([...byId.values()]));
+    } catch (e) { console.warn('Istantanea OSM assente', e.message); }
+    // 2) dati in diretta, a piccoli gruppi (le query grandi vanno in timeout sui server pubblici).
+    const groups = [sel.slice(0, 3), sel.slice(3, 7), sel.slice(7, 10), sel.slice(10)];
+    let liveOk = 0, tried = 0;
+    for (const g of groups) {
+      // Se il primo gruppo è fallito su tutti i server, è inutile insistere: resto sull'istantanea.
+      if (tried && !liveOk) break;
+      tried++;
+      const q = '[out:json][timeout:60];(' + g.map(s => `nwr${s}["name"]${b};`).join('') + ');out tags center;';
+      for (const ep of OVERPASS) {
+        try {
+          const json = await fetchJSON(ep, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: 'data=' + encodeURIComponent(q)
+          }, 75000);
+          for (const el of json.elements || []) byId.set(el.type + el.id, el);
+          liveOk++;
+          break;
+        } catch (e) { console.warn('Overpass', ep, e.message); }
+      }
+    }
+    if (!liveOk && !snapOk) throw new Error('Overpass non disponibile');
+    return normalizeOSM([...byId.values()]);
+  }
+
+  function osmKind(t) {
+    let k;
+    if (t['abandoned:railway'] || t.railway === 'abandoned_station') k = 'Stazione ferroviaria dismessa';
+    else if (t['abandoned:amenity'] || t['disused:amenity']) k = 'Struttura dismessa';
+    else if (t['abandoned:man_made']) k = 'Impianto abbandonato';
+    else if (t.castle_type || /castell/i.test(t.name)) k = 'Rudere di castello';
+    else if (t.abandoned === 'yes' || t['abandoned:building'] || t['disused:building']) k = 'Edificio abbandonato';
+    else k = 'Rudere';
+    const place = t['addr:city'] || t['is_in:city'] || t['addr:place'];
+    return place ? `${k} · ${place}` : k;
+  }
+
+  function normalizeOSM(elements) {
+    const out = [];
+    for (const el of elements) {
+      const t = el.tags || {};
+      const lat = el.lat != null ? el.lat : el.center && el.center.lat;
+      const lon = el.lon != null ? el.lon : el.center && el.center.lon;
+      if (lat == null || !t.name) continue;
+      if (t.historic === 'archaeological_site' || t.archaeological_site || t['site_type']) continue;
+      if (!inSicily(lat, lon)) continue;
+      const kind = Object.entries(t)
+        .filter(([k]) => /^(abandoned|disused|ruins|historic|building|railway|amenity|man_made)/.test(k))
+        .map(([k, v]) => `${k}=${v}`).join(' ');
+      let wiki = null;
+      if (t.wikipedia) {
+        const m = /^(\w+):(.+)$/.exec(t.wikipedia);
+        if (m) wiki = { lang: m[1], title: m[2] };
+      }
+      out.push({
+        id: `osm:${el.type}/${el.id}`, source: 'osm',
+        osm: `${el.type}/${el.id}`,
+        wikidata: t.wikidata || null,
+        name: t.name, desc: t.description || osmKind(t),
+        lat, lon, wiki, image: null,
+        tags: t,
+        cat: guessCat(t.name + ' ' + kind.replace(/[_:=]/g, ' ')),
+        types: []
+      });
+    }
+    return out;
+  }
+
+  // --- Unione e doppioni ---
+  function distM(a, b) {
+    const R = 6371000, toR = Math.PI / 180;
+    const dLat = (b.lat - a.lat) * toR, dLon = (b.lon - a.lon) * toR;
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * toR) * Math.cos(b.lat * toR) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+  const norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
+
+  function merge(lists) {
+    // Priorità: curata > wikidata > osm
+    const all = [];
+    const byQid = new Map();
+    for (const list of lists) {
+      for (const p of list) {
+        if (p.wikidata && byQid.has(p.wikidata)) {
+          const ex = byQid.get(p.wikidata);
+          ex.osm = ex.osm || p.osm; ex.tags = ex.tags || p.tags;
+          continue;
+        }
+        const dup = all.find(x => distM(x, p) < 400 && (norm(x.name) === norm(p.name) ||
+          norm(x.name).includes(norm(p.name)) || norm(p.name).includes(norm(x.name))));
+        if (dup) { dup.osm = dup.osm || p.osm; dup.tags = dup.tags || p.tags; continue; }
+        p.sicily = inSicily(p.lat, p.lon);
+        all.push(p);
+        if (p.wikidata) byQid.set(p.wikidata, p);
+      }
+    }
+    return all;
+  }
+
+  function readCache() {
+    try { return JSON.parse(localStorage.getItem(CACHE_KEY)); } catch { return null; }
+  }
+  function writeCache(data) {
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(data)); } catch { /* quota piena: pazienza */ }
+  }
+
+  /* Carica i luoghi. onUpdate viene chiamato con i dati in cache (subito)
+     e poi con i dati freschi quando arrivano. */
+  async function load({ force = false, onUpdate, onStatus }) {
+    const cached = readCache();
+    if (cached && cached.places && cached.places.length) {
+      onUpdate(cached);
+      if (!force && Date.now() - cached.updated < CACHE_TTL) return cached;
+    }
+    onStatus && onStatus('Aggiornamento dei luoghi dalle fonti…');
+    const results = {};
+    const early = {};
+    const sources = {};
+    // Fino all'arrivo dei dati freschi uso quelli vecchi di ogni fonte.
+    const old = k => cached ? cached.places.filter(p => p.source === k) : [];
+    const combine = () => merge(['curated', 'wikidata', 'osm'].map(k =>
+      (results[k] || early[k] || old(k)).map(p => ({ ...p }))));
+    const jobs = {
+      curated: fromCurated(),
+      wikidata: fromWikidata(),
+      osm: fromOSM(partial => {
+        early.osm = partial;
+        onUpdate({ updated: cached ? cached.updated : 0, places: combine(), sources: { ...sources }, partial: true });
+      })
+    };
+    await Promise.all(Object.entries(jobs).map(async ([k, pr]) => {
+      try { results[k] = await pr; sources[k] = { ok: true, n: results[k].length }; }
+      catch (e) {
+        console.warn('Fonte non raggiungibile:', k, e);
+        sources[k] = { ok: false, error: String(e.message || e) };
+        results[k] = old(k);
+      }
+      // Mostro subito i luoghi di questa fonte, senza aspettare le altre.
+      onUpdate({ updated: cached ? cached.updated : 0, places: combine(), sources: { ...sources }, partial: true });
+    }));
+    const places = combine();
+    if (!places.length && cached) return cached;
+    const data = { updated: Date.now(), places, sources };
+    writeCache(data);
+    onUpdate(data);
+    return data;
+  }
+
+  window.UrbexData = { load, CATS, inSicily, distM, riskOf, RISK_LABELS };
+})();
